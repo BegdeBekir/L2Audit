@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "l2audit"
+version = "1.0.0"
+description = "Plug in, listen for a minute and read what the network announces to every access port: each frame that opens an attack — trunk negotiation, gateway takeover, route injection, root-bridge takeover, voice VLAN hopping — becomes a finding. Reads pcap / pcapng files too. Never sends a frame."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "BegdeBekir"}]
+keywords = ["pentest", "security", "network", "layer2", "vlan-hopping", "dtp", "cdp", "lldp", "hsrp", "vrrp", "ospf", "spanning-tree", "pcap"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: System :: Networking",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/BegdeBekir/L2Audit"
+Issues = "https://github.com/BegdeBekir/L2Audit/issues"
+
+[project.scripts]
+l2audit = "l2audit.cli:main"
+
+[tool.setuptools]
+packages = ["l2audit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
