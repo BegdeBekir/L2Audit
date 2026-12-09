@@ -19,7 +19,8 @@ def frames():
 
 def test_fixture_decodes_every_protocol():
     rows = cli.collect(frames())
-    assert sorted({r["protocol"] for r in rows}) == ["cdp", "dtp", "eigrp", "hsrp", "lldp", "ospf", "rip", "stp", "vrrp", "vtp"]
+    assert sorted({r["protocol"] for r in rows}) == ["cdp", "dtp", "eigrp", "hsrp", "lacp", "lldp", "ospf", "pagp", "rip", "stp",
+                                                        "vrrp", "vtp"]
     by = {r["protocol"]: r for r in rows}
     assert by["cdp"]["platform"] == "cisco WS-C2960X-48FPD-L" and by["cdp"]["management_ip"] == ["10.77.0.2"]
     assert by["cdp"]["native_vlan"] == 1 and by["cdp"]["voice_vlan"] == 110 and "15.2(2)E6" in by["cdp"]["software"]
@@ -33,7 +34,7 @@ def test_fixture_decodes_every_protocol():
 def test_fixture_findings():
     checks = [f.check for f in cli.findings(cli.collect(frames()), "eth0")]
     assert sorted(set(checks)) == ["l2-cdp-disclosure", "l2-dtp-negotiable", "l2-eigrp-no-auth", "l2-hsrp-weak-auth",
-                                   "l2-lldp-disclosure", "l2-ospf-no-auth", "l2-rip-no-auth", "l2-stp-default-priority",
+                                   "l2-lacp-offered", "l2-lldp-disclosure", "l2-ospf-no-auth", "l2-pagp-offered", "l2-rip-no-auth", "l2-stp-default-priority",
                                    "l2-voice-vlan", "l2-vrrp-weak-auth", "l2-vtp-advertisements"]
     assert checks.count("l2-stp-default-priority") == 1          # one root, seen as STP and PVST+
 
@@ -132,7 +133,7 @@ def test_unrelated_traffic_ignored():
 
 def test_write_and_reread(tmp_path):
     p = tmp_path / "x.pcap"
-    assert pcap.write_file(str(p), frames()) == 11
+    assert pcap.write_file(str(p), frames()) == 13
     assert [f for _, f in pcap.read_file(str(p))] == [f for _, f in frames()]
 
 
@@ -163,3 +164,36 @@ def test_live_capture_needs_linux(monkeypatch):
     monkeypatch.delattr(pcap.socket, "AF_PACKET", raising=False)
     with pytest.raises(pcap.CaptureError):
         pcap.capture("eth0", 1)
+
+
+# -- link aggregation ---------------------------------------------------------------------------------------------
+
+def lacpdu(state, partner=b"\x00" * 6):
+    actor = struct.pack(">BBH", 1, 20, 32768) + SW + struct.pack(">HHHB", 7, 32768, 3, state) + b"\x00" * 3
+    part = struct.pack(">BBH", 2, 20, 32768) + partner + struct.pack(">HHHB", 7, 32768, 9, 0x3D) + b"\x00" * 3
+    body = b"\x01\x01" + actor + part + struct.pack(">BBH", 3, 16, 0x8000) + b"\x00" * 12 + b"\x00\x00" + b"\x00" * 50
+    return bytes.fromhex("0180c2000002") + SW + struct.pack(">H", 0x8809) + body
+
+
+def test_lacp_active_and_passive():
+    proto, key, d = cli.decode(lacpdu(0x45))
+    assert proto == "lacp" and key == "00:1a:2b:3c:4d:01" and d["mode"] == "active" and d["actor_key"] == 7
+    assert d["actor_state"] == ["active", "aggregatable", "defaulted"] and d["partnered"] is False
+    f = cli.findings(cli.collect([(0, lacpdu(0x45))]), "eth0")
+    assert [(x.check, x.severity) for x in f] == [("l2-lacp-offered", "medium")] and "no partner yet" in f[0].detail
+    proto, key, d = cli.decode(lacpdu(0x3C, partner=bytes.fromhex("aabbccddeeff")))
+    assert d["mode"] == "passive" and d["partnered"] is True and d["partner_system"] == "aa:bb:cc:dd:ee:ff"
+    assert cli.findings(cli.collect([(0, lacpdu(0x3C))]), "eth0")[0].severity == "low"
+
+
+def test_marker_pdu_ignored():
+    fr = bytes.fromhex("0180c2000002") + SW + struct.pack(">H", 0x8809) + b"\x02\x01" + b"\x00" * 40
+    assert cli.decode(fr) is None
+
+
+def test_pagp_auto():
+    body = struct.pack(">BB", 1, 0x02) + SW + b"\x00" * 34 + struct.pack(">HH", 0, 1) + tlv(2, b"Gi0/5")
+    proto, key, d = cli.decode(snap(0x0104, body))
+    assert proto == "pagp" and d["mode"] == "auto" and d["port"] == "Gi0/5"
+    f = cli.findings(cli.collect([(0, snap(0x0104, body))]), "eth0")
+    assert [(x.check, x.severity) for x in f] == [("l2-pagp-offered", "low")]

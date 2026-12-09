@@ -17,6 +17,8 @@ from . import _pcap as pcap
 
 CISCO_OUI = b"\x00\x00\x0c"
 DTP_ADMIN = {1: "on", 2: "off", 3: "desirable", 4: "auto"}
+LACP_STATE = [(0x01, "active"), (0x02, "short-timeout"), (0x04, "aggregatable"), (0x08, "in-sync"), (0x10, "collecting"),
+              (0x20, "distributing"), (0x40, "defaulted"), (0x80, "expired")]
 HSRP_STATES = {0: "initial", 1: "learn", 2: "listen", 4: "speak", 8: "standby", 16: "active"}
 
 
@@ -61,7 +63,7 @@ def classify(fr: bytes):
         if len(p) >= 3 and p[0] == 0x42 and p[1] == 0x42:
             return "stp", dict(base, data=p[3:])
         return None
-    if t in (0x88CC, 0x888E):
+    if t in (0x88CC, 0x888E, 0x8809):
         return "ether", dict(base, type=t, data=fr[off:])
     if t == 0x0800 and len(fr) >= off + 20:
         h = fr[off:]
@@ -202,6 +204,48 @@ def lldp(data: bytes) -> dict:
     return out
 
 
+def lacp(data: bytes) -> dict:
+    """IEEE 802.3ad / 802.1AX LACPDU (slow protocols subtype 1): actor and partner system, key, port and state."""
+    if len(data) < 2 or data[0] != 1:
+        return {}
+    out = {"version": data[1]}
+    off = 2
+    while off + 2 <= len(data):
+        t, ln = data[off], data[off + 1]
+        if t == 0 or ln < 2:
+            break
+        v = data[off + 2:off + ln]
+        if t in (1, 2) and len(v) >= 15:
+            who = "actor" if t == 1 else "partner"
+            state = v[14]
+            out[who + "_system"] = mac(v[2:8])
+            out[who + "_priority"] = u16(v, 0)
+            out[who + "_key"] = u16(v, 8)
+            out[who + "_port"] = u16(v, 12)
+            out[who + "_state"] = [n for bit, n in LACP_STATE if state & bit]
+        off += ln
+    out["mode"] = "active" if "active" in out.get("actor_state", []) else "passive"
+    out["partnered"] = out.get("partner_system", "00:00:00:00:00:00") != "00:00:00:00:00:00" and \
+        "defaulted" not in out.get("actor_state", [])
+    return out
+
+
+def pagp(data: bytes) -> dict:
+    """Cisco PAgP (SNAP pid 0x0104): version, auto / desirable mode, device id, port name from the TLVs."""
+    if len(data) < 8 or data[0] != 1:
+        return {}
+    flags = data[1]
+    out = {"version": 1, "mode": "auto" if flags & 0x02 else "desirable", "device_id": mac(data[2:8])}
+    off = 46                                                       # 2 + local (20) + partner (20) + counts (4)
+    if len(data) >= off:
+        for t, v in tlvs16(data, off):
+            if t == 1:
+                out["device_name"] = text(v)
+            elif t == 2:
+                out["port"] = text(v)
+    return out
+
+
 def hsrp(data: bytes, port: int) -> dict:
     if port == 1985 and len(data) >= 20 and data[0] == 0:
         out = {"version": 1, "state": HSRP_STATES.get(data[2], data[2]), "priority": data[5], "group": data[6],
@@ -316,6 +360,9 @@ def decode(fr: bytes):
             return "cdp", d.get("device_id", i["src"]), dict(d, source=i["src"], **vl)
         if pid == 0x2004:
             return "dtp", i["src"], dict(dtp(i["data"]), source=i["src"], **vl)
+        if pid == 0x0104:
+            d = pagp(i["data"])
+            return ("pagp", d.get("device_id", i["src"]), dict(d, source=i["src"], **vl)) if d else None
         if pid == 0x2003:
             d = vtp(i["data"])
             return "vtp", d.get("domain", i["src"]), dict(d, source=i["src"], **vl)
@@ -330,6 +377,9 @@ def decode(fr: bytes):
         if i["type"] == 0x88CC:
             d = lldp(i["data"])
             return "lldp", d.get("system_name") or d.get("chassis") or i["src"], dict(d, source=i["src"], **vl)
+        if i["type"] == 0x8809:
+            d = lacp(i["data"])
+            return ("lacp", d.get("actor_system", i["src"]), dict(d, source=i["src"], **vl)) if d else None
         return "eapol", i["src"], dict(source=i["src"], **vl)
     if kind == "tagged":
         return "dot1q", str(i["vlans"][0]), {"source": i["src"], "vlan": i["vlans"][0]}
@@ -389,6 +439,8 @@ def summary(r: dict) -> str:
             "hsrp": ("version", "group", "state", "priority", "virtual_ip", "auth"),
             "vrrp": ("version", "vrid", "priority", "virtual_ip", "auth"), "glbp": ("group", "virtual_ip", "auth"),
             "ospf": ("router_id", "area", "auth"), "eigrp": ("as", "auth"), "rip": ("version", "routes", "auth"),
+            "lacp": ("mode", "actor_system", "actor_key", "actor_port", "partner_system"),
+            "pagp": ("mode", "device_name", "port", "device_id"),
             "eapol": (), "dot1q": ("vlan",)}.get(p, ())
     parts = []
     for k in pick:
@@ -485,6 +537,27 @@ def findings(rows: list, iface: str) -> list[core.Finding]:
                 {k: r[k] for k in ("source", "auth", "area", "router_id", "as", "version", "password") if r.get(k) not in (None, "")},
                 "Enable cryptographic authentication (OSPF / EIGRP / RIPv2 MD5 or SHA), and make user-facing interfaces "
                 "passive so no routing protocol is spoken to hosts.", host=r["source"])
+    for r in by.get("lacp", []):
+        add("lacp", "l2-lacp-offered", "Switch port offers link aggregation (LACP %s, key %s)" % (r.get("mode"), r.get("actor_key")),
+            "medium" if r.get("mode") == "active" else "low",
+            "%s sends LACPDUs (%s mode, system %s, key %s, port %s%s). The port is a member of a port-channel / LAG — normally "
+            "a server, hypervisor or switch uplink, and usually a trunk. A host that answers with LACP joins the bundle and "
+            "receives the traffic the switch hashes onto this link, often for several VLANs; a bundle left without a partner "
+            "here also points at a cabling or patching mistake." % (
+                r["source"], r.get("mode"), r.get("actor_system"), r.get("actor_key"), r.get("actor_port"),
+                "; partner %s" % r["partner_system"] if r.get("partnered") else "; no partner yet"),
+            {k: r.get(k) for k in ("source", "mode", "actor_system", "actor_key", "actor_port", "actor_state", "partner_system")},
+            "Use port-channels only on infrastructure ports; on access ports remove 'channel-group', and enable "
+            "'lacp suspend-individual' / port security where a LAG must face a host.")
+    for r in by.get("pagp", []):
+        add("pagp", "l2-pagp-offered", "Switch port negotiates EtherChannel (PAgP %s)" % r.get("mode"),
+            "medium" if r.get("mode") == "desirable" else "low",
+            "%s sends PAgP (%s mode%s%s). The port will form an EtherChannel with any device that answers, joining a bundle that "
+            "is normally reserved for switches and servers and usually carries a trunk." % (
+                r["source"], r.get("mode"), ", device %s" % r["device_name"] if r.get("device_name") else "",
+                ", port %s" % r["port"] if r.get("port") else ""),
+            {k: r.get(k) for k in ("source", "mode", "device_id", "device_name", "port")},
+            "Remove 'channel-group ... mode auto/desirable' from access ports; use LACP with fixed configuration on uplinks only.")
     tagged = by.get("dot1q", [])
     if tagged:
         add("dot1q", "l2-tagged-frames", "802.1Q-tagged frames reach this port (VLANs %s)" % ", ".join(sorted({str(r["vlan"]) for r in tagged})),

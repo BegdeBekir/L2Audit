@@ -26,6 +26,8 @@ Step **55** of the internal network pentest toolkit — see [the full list](#the
 | Check | Severity | What it means |
 |---|---|---|
 | `l2-dtp-negotiable` | high | The port negotiates trunking (DTP desirable / auto / on) |
+| `l2-lacp-offered` | medium/low | The port sends LACPDUs: a port-channel member (active: medium, passive: low) |
+| `l2-pagp-offered` | medium/low | The port negotiates a Cisco EtherChannel (PAgP desirable: medium, auto: low) |
 | `l2-dtp-enabled` | low | DTP still sent on a port forced to access |
 | `l2-hsrp-weak-auth` | high | HSRP without authentication or with a plain-text password |
 | `l2-vrrp-weak-auth` | high | VRRP without authentication or with a plain-text password (VRRPv3 has none) |
