@@ -4,6 +4,10 @@
 
 **Plug in, listen for a minute and read what the network announces to every access port: each frame that opens an attack — trunk negotiation, gateway takeover, route injection, root-bridge takeover, voice VLAN hopping — becomes a finding. Reads pcap / pcapng files too. Never sends a frame.**
 
+![L2Audit — a real run](docs/demo.svg)
+
+<sub>A real run, recorded for this README — where it ran is in the window title and under [Tested against](#tested-against).</sub>
+
 The first minute on an internal port says a lot about the network. Switches and routers announce themselves to
 every host, and several of those announcements are invitations:
 
